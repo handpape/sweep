@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
@@ -10,6 +11,7 @@ use serde::Serialize;
 
 use sweep::app::{App, StatusMessage};
 use sweep::config::{self, CliOverrides, Config, FileConfig};
+use sweep::delete::{self, DeleteEvent};
 use sweep::model::{self, Artifact, Child, Kind, Status};
 use sweep::scan::{self, ScanOptions};
 use sweep::ui;
@@ -84,7 +86,8 @@ fn run_tui(config: &Config, home: Option<PathBuf>) -> Result<()> {
 
     // 패닉 때도 터미널을 되돌리는 훅을 ratatui가 설치한다.
     let mut terminal = ratatui::try_init().context("터미널을 준비하지 못했어요")?;
-    let outcome = event_loop(&mut terminal, &mut app, &opts);
+    app.dry_run = config.dry_run;
+    let outcome = event_loop(&mut terminal, &mut app, &opts, config.dry_run);
     ratatui::restore();
     outcome
 }
@@ -93,10 +96,12 @@ fn event_loop(
     terminal: &mut ratatui::DefaultTerminal,
     app: &mut App,
     opts: &ScanOptions,
+    dry_run: bool,
 ) -> Result<()> {
     let roots = opts.all_roots().len();
     app.start_scan(roots, SystemTime::now());
     let mut scan = scan::spawn(opts.clone());
+    let mut deleter: Option<Receiver<DeleteEvent>> = None;
 
     while !app.should_quit {
         if app.rescan_requested {
@@ -107,6 +112,22 @@ fn event_loop(
         // 쌓인 이벤트를 비운다. 너무 많으면 다음 차례로 넘겨 키 입력이 밀리지 않게 한다.
         for event in scan.try_iter().take(MAX_EVENTS_PER_TICK) {
             app.apply(event);
+        }
+
+        if let Some(action) = app.delete_request.take() {
+            let job = delete::Job {
+                targets: app.delete_targets(),
+                action,
+                roots: opts.all_roots(),
+                found: app.found.clone(),
+                dry_run,
+            };
+            deleter = Some(delete::spawn(job));
+        }
+        if let Some(rx) = &deleter {
+            if drain_deleter(rx, app) {
+                deleter = None;
+            }
         }
 
         if let Some(path) = app.reveal_request.take() {
@@ -136,6 +157,34 @@ fn event_loop(
         }
     }
     Ok(())
+}
+
+/// 삭제 스레드 이벤트를 비운다. 삭제가 끝났으면 `true`.
+fn drain_deleter(rx: &Receiver<DeleteEvent>, app: &mut App) -> bool {
+    loop {
+        match rx.try_recv() {
+            Ok(DeleteEvent::Done(report)) => {
+                app.apply_delete(DeleteEvent::Done(report));
+                return true;
+            }
+            Ok(event) => app.apply_delete(event),
+            Err(TryRecvError::Empty) => return false,
+            Err(TryRecvError::Disconnected) => {
+                // 결과 없이 스레드가 끝났다 (패닉 등). 화면이 삭제 중에 멈춰 있지 않게 실패로 마무리한다.
+                let failed = app
+                    .delete_targets()
+                    .into_iter()
+                    .map(|t| (t.path, "삭제 스레드가 중간에 멈췄어요".to_string()))
+                    .collect();
+                app.apply_delete(DeleteEvent::Done(delete::Report {
+                    dry_run: app.dry_run,
+                    done: Vec::new(),
+                    failed,
+                }));
+                return true;
+            }
+        }
+    }
 }
 
 /// Finder에서 경로를 선택한 상태로 보여준다 (`open -R`). macOS 전용.

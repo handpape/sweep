@@ -84,6 +84,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     }
     footer::draw_status(frame, a.status, app);
     footer::draw_keys(frame, a.footer);
+    if app.confirm_open {
+        modal::draw(frame, area, app);
+    }
 }
 
 // ---- 공용 문자열 도우미 ----

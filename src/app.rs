@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+use crate::delete::{Action, DeleteEvent, Report, Target};
 #[cfg(test)]
 use crate::model::Child;
 use crate::model::{Artifact, Kind, ScanEvent, Status};
@@ -89,6 +90,15 @@ impl StatusMessage {
     }
 }
 
+/// 삭제 진행 상태 (상태줄에 표시).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeleteProgress {
+    /// 처리 중인 항목 번호 (0부터).
+    pub index: usize,
+    pub total: usize,
+    pub path: PathBuf,
+}
+
 /// 스캔 진행 상태 (헤더에 표시).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScanInfo {
@@ -130,6 +140,22 @@ pub struct App {
     pub detail_visible: bool,
     /// `o`를 눌렀다. 메인 루프가 Finder에서 이 경로를 보여주고 비운다.
     pub reveal_request: Option<PathBuf>,
+    /// 이번 스캔에서 찾은 경로 전체 (`min_size`보다 작은 것 포함). 삭제 재검증에 쓴다.
+    pub found: HashSet<PathBuf>,
+    /// 확인 창이 열려 있는지.
+    pub confirm_open: bool,
+    /// 확인 창에서 고른 삭제 방법. 메인 루프가 삭제 스레드를 시작하고 비운다.
+    pub delete_request: Option<Action>,
+    /// 삭제 진행 중이면 `Some`.
+    pub deleting: Option<DeleteProgress>,
+    /// 마지막으로 시작한 삭제 방법 (결과 문구용).
+    pub last_action: Option<Action>,
+    /// 삭제 중에 `q`를 눌렀다. 끝나면 종료한다.
+    pub quit_after_delete: bool,
+    /// 마지막 삭제에서 실패한 항목과 이유 (도움말 팝업에 보여준다).
+    pub last_failures: Vec<(PathBuf, String)>,
+    /// `--dry-run`. 확인 창과 결과 문구에 표시한다.
+    pub dry_run: bool,
     /// 작업 시각을 `2d ago`로 바꿀 때 기준 시각.
     pub now: SystemTime,
     /// 경로를 `~/...`로 줄여 보여줄 때 쓴다.
@@ -169,6 +195,14 @@ impl App {
             child_cursor: 0,
             detail_visible: true,
             reveal_request: None,
+            found: HashSet::new(),
+            confirm_open: false,
+            delete_request: None,
+            deleting: None,
+            last_action: None,
+            quit_after_delete: false,
+            last_failures: Vec::new(),
+            dry_run: false,
             now,
             home,
             active_days,
@@ -183,6 +217,7 @@ impl App {
     /// 새 스캔을 시작할 때 이전 결과를 모두 지운다. 이번 세션에서 확보한 합계는 남긴다.
     pub fn start_scan(&mut self, roots: usize, now: SystemTime) {
         self.items.clear();
+        self.found.clear();
         self.selected.clear();
         self.auto_select = true;
         self.cursor = 0;
@@ -218,6 +253,7 @@ impl App {
 
     /// 정렬 순서를 지키며 넣는다. 커서는 가리키던 항목을 따라간다.
     fn insert(&mut self, a: Artifact) {
+        self.found.insert(a.path.clone());
         if a.bytes < self.min_size || self.items.iter().any(|x| x.path == a.path) {
             return;
         }
@@ -312,22 +348,33 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.request_quit();
+            return;
+        }
+        if self.confirm_open {
+            self.handle_confirm_key(key.code);
+            return;
+        }
         if self.focus == Focus::Detail && self.handle_detail_key(key.code) {
             return;
         }
         let page = self.viewport.saturating_sub(1).max(1);
         match key.code {
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.should_quit = true
-            }
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => self.request_quit(),
             KeyCode::Down | KeyCode::Char('j') => self.move_by(1),
             KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),
             KeyCode::PageDown => self.move_by(page as isize),
             KeyCode::PageUp => self.move_by(-(page as isize)),
             KeyCode::Home | KeyCode::Char('g') => self.move_to(0),
             KeyCode::End | KeyCode::Char('G') => self.move_to(usize::MAX),
+            KeyCode::Char('R') if self.deleting.is_some() => {
+                self.message = Some(StatusMessage::warn(
+                    "삭제가 끝난 뒤에 다시 스캔할 수 있어요",
+                ))
+            }
             KeyCode::Char('R') => self.rescan_requested = true,
+            KeyCode::Char('d') => self.open_confirm(),
             KeyCode::Char(' ') => self.toggle_current(),
             KeyCode::Char('a') => self.select_stale(),
             KeyCode::Char('x') => {
@@ -344,6 +391,121 @@ impl App {
             KeyCode::Enter => self.focus_detail(),
             KeyCode::Char('o') => self.reveal_request = self.current().map(|a| a.path.clone()),
             _ => {}
+        }
+    }
+
+    /// `q`/`Ctrl+C`. 삭제 중이면 끝날 때까지 기다린다.
+    fn request_quit(&mut self) {
+        if self.deleting.is_some() {
+            self.quit_after_delete = true;
+            self.message = Some(StatusMessage::warn("삭제가 끝나면 종료해요…"));
+        } else {
+            self.should_quit = true;
+        }
+    }
+
+    /// `d`: 선택이 있으면 확인 창을 연다.
+    fn open_confirm(&mut self) {
+        if self.deleting.is_some() {
+            self.message = Some(StatusMessage::warn("삭제가 진행 중이에요"));
+        } else if self.selected_items().next().is_some() {
+            self.confirm_open = true;
+        }
+    }
+
+    /// 확인 창의 키. `Enter`는 항상 휴지통이고, 영구 삭제는 `D`로만 한다.
+    fn handle_confirm_key(&mut self, code: KeyCode) {
+        let action = match code {
+            KeyCode::Char('t') | KeyCode::Enter => Some(Action::Trash),
+            KeyCode::Char('D') => Some(Action::Delete),
+            KeyCode::Char('n') | KeyCode::Esc => None,
+            _ => return,
+        };
+        self.confirm_open = false;
+        if let Some(action) = action {
+            let total = self.selected_items().count();
+            let first = self.selected_items().next().map(|a| a.path.clone());
+            if let Some(path) = first {
+                self.delete_request = Some(action);
+                self.last_action = Some(action);
+                self.deleting = Some(DeleteProgress {
+                    index: 0,
+                    total,
+                    path,
+                });
+            }
+        }
+    }
+
+    /// 지울 항목 (선택된 것, 목록 순서).
+    pub fn delete_targets(&self) -> Vec<Target> {
+        self.selected_items()
+            .map(|a| Target {
+                path: a.path.clone(),
+                kind: a.kind,
+                bytes: a.bytes,
+            })
+            .collect()
+    }
+
+    /// 확인 창 제목과 경고에 쓰는 (개수, 합계, 작업 중 개수).
+    pub fn selection_summary(&self) -> (usize, u64, usize) {
+        self.selected_items().fold((0, 0, 0), |(n, b, act), a| {
+            (
+                n + 1,
+                b + a.bytes,
+                act + usize::from(a.status == Status::Active),
+            )
+        })
+    }
+
+    /// 삭제 스레드에서 온 이벤트 하나를 반영한다.
+    pub fn apply_delete(&mut self, event: DeleteEvent) {
+        match event {
+            DeleteEvent::Progress { index, total, path } => {
+                self.deleting = Some(DeleteProgress { index, total, path })
+            }
+            DeleteEvent::Done(report) => self.finish_delete(report),
+        }
+    }
+
+    fn finish_delete(&mut self, report: Report) {
+        self.deleting = None;
+        let n = report.done.len();
+        let bytes = crate::scan::size::human(report.freed());
+        let mut text = if report.dry_run {
+            format!("(dry-run) 지웠을 항목: {n}개 · {bytes}")
+        } else {
+            let keep = self.current().map(|c| c.path.clone());
+            let gone: HashSet<&PathBuf> = report.done.iter().map(|t| &t.path).collect();
+            self.items.retain(|a| !gone.contains(&a.path));
+            self.selected.retain(|p| !gone.contains(p));
+            self.freed += report.freed();
+            self.follow(keep, false);
+            if n == 0 {
+                "지운 항목 없음".to_string()
+            } else {
+                format!("✓ {n}개 · {bytes} {}", self.last_action_label())
+            }
+        };
+        self.last_failures = report.failed;
+        let warn = !self.last_failures.is_empty();
+        if warn {
+            text.push_str(&format!(
+                " · ⚠ {}개 실패 — 자세히 보려면 ?",
+                self.last_failures.len()
+            ));
+        }
+        self.message = Some(StatusMessage { text, warn });
+        if self.quit_after_delete {
+            self.should_quit = true;
+        }
+    }
+
+    fn last_action_label(&self) -> &'static str {
+        match self.last_action {
+            Some(Action::Delete) => "영구 삭제",
+            _ => "휴지통으로 이동",
         }
     }
 
@@ -1006,5 +1168,200 @@ mod detail_tests {
         assert!(app.selected.contains(&PathBuf::from("/p/a/target")));
         press(&mut app, KeyCode::Tab);
         assert_eq!(app.focus, Focus::List);
+    }
+}
+
+#[cfg(test)]
+mod delete_flow_tests {
+    use super::*;
+
+    fn art(name: &str, bytes: u64, status: Status) -> Artifact {
+        Artifact {
+            path: PathBuf::from(format!("/p/{name}/target")),
+            kind: Kind::Target,
+            bytes,
+            top_children: vec![],
+            project_modified: None,
+            status,
+            rebuild: String::new(),
+        }
+    }
+
+    fn app() -> App {
+        let mut app = App::new(SystemTime::UNIX_EPOCH, None, 3, 30, 0);
+        app.set_viewport(10);
+        app.start_scan(1, SystemTime::UNIX_EPOCH);
+        for a in [
+            art("a", 300, Status::Stale),
+            art("b", 200, Status::Active),
+            art("c", 100, Status::Normal),
+        ] {
+            app.apply(ScanEvent::Found(a));
+        }
+        app.selected.insert(PathBuf::from("/p/b/target"));
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn done(app: &App, names: &[&str], failed: &[&str], dry_run: bool) -> Report {
+        Report {
+            dry_run,
+            done: names
+                .iter()
+                .map(|n| {
+                    let a = app
+                        .items
+                        .iter()
+                        .find(|a| a.path.ends_with(format!("{n}/target")))
+                        .unwrap();
+                    Target {
+                        path: a.path.clone(),
+                        kind: a.kind,
+                        bytes: a.bytes,
+                    }
+                })
+                .collect(),
+            failed: failed
+                .iter()
+                .map(|n| (PathBuf::from(format!("/p/{n}/target")), "이유".to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn d_opens_confirm_only_with_selection() {
+        let mut app = app();
+        assert_eq!(app.selection_summary(), (2, 500, 1));
+        press(&mut app, KeyCode::Char('d'));
+        assert!(app.confirm_open);
+        press(&mut app, KeyCode::Char('n'));
+        assert!(!app.confirm_open);
+        assert!(app.delete_request.is_none());
+
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Char('d'));
+        assert!(!app.confirm_open);
+    }
+
+    #[test]
+    fn confirm_keys_choose_action() {
+        for (key, want) in [
+            (KeyCode::Char('t'), Some(Action::Trash)),
+            (KeyCode::Enter, Some(Action::Trash)),
+            (KeyCode::Char('D'), Some(Action::Delete)),
+            (KeyCode::Esc, None),
+        ] {
+            let mut app = app();
+            press(&mut app, KeyCode::Char('d'));
+            press(&mut app, key);
+            assert!(!app.confirm_open);
+            assert_eq!(app.delete_request, want, "{key:?}");
+            assert_eq!(app.deleting.is_some(), want.is_some());
+        }
+    }
+
+    #[test]
+    fn other_keys_ignored_while_confirm_open() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Down);
+        assert!(app.confirm_open && !app.should_quit);
+        assert_eq!(app.selected.len(), 2);
+        assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn targets_are_selected_items() {
+        let app = app();
+        let paths: Vec<_> = app.delete_targets().into_iter().map(|t| t.path).collect();
+        assert_eq!(
+            paths,
+            [PathBuf::from("/p/a/target"), PathBuf::from("/p/b/target")]
+        );
+        assert!(app.found.contains(&PathBuf::from("/p/c/target")));
+    }
+
+    #[test]
+    fn finished_delete_updates_list_and_freed() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('t'));
+        let report = done(&app, &["a"], &["b"], false);
+        app.apply_delete(DeleteEvent::Done(report));
+        assert!(app.deleting.is_none());
+        assert_eq!(app.items.len(), 2);
+        assert_eq!(app.freed, 300);
+        assert_eq!(app.total(None), 300);
+        assert!(!app.selected.contains(&PathBuf::from("/p/a/target")));
+        assert!(app.selected.contains(&PathBuf::from("/p/b/target")));
+        let m = app.message.clone().unwrap();
+        assert!(m.warn);
+        assert_eq!(
+            m.text,
+            "✓ 1개 · 300 B 휴지통으로 이동 · ⚠ 1개 실패 — 자세히 보려면 ?"
+        );
+        assert_eq!(app.last_failures.len(), 1);
+    }
+
+    #[test]
+    fn permanent_delete_message() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('D'));
+        let report = done(&app, &["a", "b"], &[], false);
+        app.apply_delete(DeleteEvent::Done(report));
+        let m = app.message.unwrap();
+        assert!(!m.warn);
+        assert_eq!(m.text, "✓ 2개 · 500 B 영구 삭제");
+    }
+
+    #[test]
+    fn dry_run_keeps_list() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('t'));
+        let report = done(&app, &["a", "b"], &[], true);
+        app.apply_delete(DeleteEvent::Done(report));
+        assert_eq!(app.items.len(), 3);
+        assert_eq!(app.freed, 0);
+        assert_eq!(
+            app.message.unwrap().text,
+            "(dry-run) 지웠을 항목: 2개 · 500 B"
+        );
+    }
+
+    #[test]
+    fn quit_waits_for_delete() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('d'));
+        press(&mut app, KeyCode::Char('t'));
+        press(&mut app, KeyCode::Char('q'));
+        assert!(!app.should_quit);
+        assert!(app.quit_after_delete);
+        press(&mut app, KeyCode::Char('R'));
+        assert!(!app.rescan_requested);
+        press(&mut app, KeyCode::Char('d'));
+        assert!(!app.confirm_open);
+        app.apply_delete(DeleteEvent::Progress {
+            index: 1,
+            total: 2,
+            path: PathBuf::from("/p/b/target"),
+        });
+        assert_eq!(app.deleting.as_ref().unwrap().index, 1);
+        let report = done(&app, &["a"], &[], false);
+        app.apply_delete(DeleteEvent::Done(report));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn rescan_forgets_found() {
+        let mut app = app();
+        app.start_scan(1, SystemTime::UNIX_EPOCH);
+        assert!(app.found.is_empty());
     }
 }

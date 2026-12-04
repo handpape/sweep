@@ -11,16 +11,34 @@ use crate::app::{App, Focus};
 use crate::scan::size::human;
 
 pub fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
-    let left = match &app.message {
-        Some(m) => Span::styled(
+    let deleting = app.deleting.as_ref().map(|d| {
+        let (dir, name) = super::split_path(&d.path, app.home.as_deref());
+        let waiting = if app.quit_after_delete {
+            " · 끝나면 종료해요"
+        } else {
+            ""
+        };
+        Span::styled(
+            format!(
+                "deleting {}/{} · {dir}{name}{waiting}",
+                d.index + 1,
+                d.total
+            ),
+            Style::new().fg(theme::ACCENT),
+        )
+    });
+    let left = match (&app.message, deleting) {
+        // 삭제 중에는 진행 상황을 보여준다.
+        (_, Some(progress)) => progress,
+        (Some(m), None) => Span::styled(
             m.text.clone(),
             Style::new().fg(if m.warn { theme::ACCENT } else { theme::OK }),
         ),
-        None if app.focus == Focus::Detail => Span::styled(
+        (None, None) if app.focus == Focus::Detail => Span::styled(
             "↑↓ 하위 폴더 고르기 · o Finder에서 열기 · Enter/Esc 목록으로",
             Style::new().fg(theme::TEXT_DIM),
         ),
-        None => Span::styled(
+        (None, None) => Span::styled(
             format!(
                 "Space로 선택 · {}일 넘게 안 건드린 폴더는 미리 골라뒀어요",
                 app.stale_days

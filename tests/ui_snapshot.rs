@@ -246,9 +246,41 @@ fn resizing_keeps_layout_sane() {
 }
 
 #[test]
+fn confirm_dialog_120x40() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = demo_app();
+    // 작업 중 항목도 하나 선택해서 경고 문구가 보이게 한다.
+    app.selected
+        .insert(PathBuf::from("/Users/me/dev/gitglance/target"));
+    app.handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    assert!(app.confirm_open);
+    let terminal = render(&mut app, 120, 40);
+    insta::assert_snapshot!(terminal.backend());
+}
+
+#[test]
+fn deleting_status_line() {
+    let mut app = demo_app();
+    app.deleting = Some(sweep::app::DeleteProgress {
+        index: 1,
+        total: 4,
+        path: PathBuf::from("/Users/me/dev/keybar/target"),
+    });
+    let text = render(&mut app, 120, 40).backend().to_string();
+    assert!(
+        text.contains("deleting 2/4 · ~/dev/keybar/target"),
+        "{text}"
+    );
+}
+
+#[test]
 fn tiny_terminal_does_not_panic() {
     let mut app = demo_app();
     for (w, h) in [(1, 1), (20, 5), (99, 8), (100, 6)] {
+        render(&mut app, w, h);
+    }
+    app.confirm_open = true;
+    for (w, h) in [(1, 1), (20, 5), (40, 4), (99, 8)] {
         render(&mut app, w, h);
     }
 }

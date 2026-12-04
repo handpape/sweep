@@ -184,6 +184,17 @@ fn scanning_header_shows_spinner_and_counts() {
 }
 
 #[test]
+fn tab_and_sort_change_title() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = demo_app();
+    app.handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE));
+    let text = render(&mut app, 120, 40).backend().to_string();
+    assert!(text.contains("오래된 순 · 2개"), "{text}");
+    assert!(!text.contains("gitglance"), "{text}");
+}
+
+#[test]
 fn tiny_terminal_does_not_panic() {
     let mut app = demo_app();
     for (w, h) in [(1, 1), (20, 5), (99, 8), (100, 6)] {

@@ -36,7 +36,8 @@ pub fn body_height(area: Rect) -> u16 {
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let visible = app.visible();
-    let block = block(format!("크기순 · {}개", visible.len())).padding(Padding::horizontal(1));
+    let block = block(format!("{} · {}개", app.sort.label(), visible.len()))
+        .padding(Padding::horizontal(1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 

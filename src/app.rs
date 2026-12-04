@@ -7,7 +7,52 @@ use std::time::{Duration, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::model::{Artifact, Kind, ScanEvent};
+use crate::model::{Artifact, Kind, ScanEvent, Status};
+
+/// 목록 정렬 기준. `s`로 순환한다.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortKey {
+    /// 크기 큰 순.
+    #[default]
+    Size,
+    /// 프로젝트 작업 시각이 오래된 순. 시각을 모르면 맨 뒤.
+    Oldest,
+    /// 경로 가나다순.
+    Path,
+}
+
+impl SortKey {
+    pub fn next(self) -> Self {
+        match self {
+            SortKey::Size => SortKey::Oldest,
+            SortKey::Oldest => SortKey::Path,
+            SortKey::Path => SortKey::Size,
+        }
+    }
+
+    /// 목록 제목에 쓰는 이름.
+    pub fn label(self) -> &'static str {
+        match self {
+            SortKey::Size => "크기순",
+            SortKey::Oldest => "오래된 순",
+            SortKey::Path => "경로순",
+        }
+    }
+
+    pub fn compare(self, a: &Artifact, b: &Artifact) -> Ordering {
+        let by_size = || b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path));
+        match self {
+            SortKey::Size => by_size(),
+            SortKey::Oldest => match (a.project_modified, b.project_modified) {
+                (Some(x), Some(y)) => x.cmp(&y).then_with(by_size),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => by_size(),
+            },
+            SortKey::Path => a.path.cmp(&b.path),
+        }
+    }
+}
 
 /// 스캔 진행 상태 (헤더에 표시).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -22,8 +67,9 @@ pub struct ScanInfo {
 
 #[derive(Debug)]
 pub struct App {
-    /// 크기 큰 순으로 정렬된 전체 항목 (`min_size` 이상만).
+    /// `sort` 순서로 정렬된 전체 항목 (`min_size` 이상만).
     pub items: Vec<Artifact>,
+    pub sort: SortKey,
     /// 보이는 목록 안에서의 커서 위치.
     pub cursor: usize,
     /// 목록 맨 위에 보이는 행.
@@ -33,6 +79,8 @@ pub struct App {
     /// 목록에 한 번에 보이는 행 수. 메인 루프가 터미널 크기로 정해 준다.
     pub viewport: usize,
     pub selected: HashSet<PathBuf>,
+    /// 스캔 중 찾은 오래된 항목을 자동으로 선택할지. 사용자가 선택을 바꾸면 꺼진다.
+    pub auto_select: bool,
     /// `None`이면 `All` 탭.
     pub tab: Option<Kind>,
     pub scan: ScanInfo,
@@ -64,11 +112,13 @@ impl App {
     ) -> Self {
         Self {
             items: Vec::new(),
+            sort: SortKey::Size,
             cursor: 0,
             offset: 0,
             cursor_touched: false,
             viewport: 10,
             selected: HashSet::new(),
+            auto_select: true,
             tab: None,
             scan: ScanInfo::default(),
             freed: 0,
@@ -88,6 +138,7 @@ impl App {
     pub fn start_scan(&mut self, roots: usize, now: SystemTime) {
         self.items.clear();
         self.selected.clear();
+        self.auto_select = true;
         self.cursor = 0;
         self.offset = 0;
         self.cursor_touched = false;
@@ -126,15 +177,19 @@ impl App {
             .current()
             .filter(|_| self.cursor_touched)
             .map(|c| c.path.clone());
+        if self.auto_select && a.status == Status::Stale {
+            self.selected.insert(a.path.clone());
+        }
+        let sort = self.sort;
         let at = self
             .items
-            .partition_point(|x| compare(x, &a) != Ordering::Greater);
+            .partition_point(|x| sort.compare(x, &a) != Ordering::Greater);
         self.items.insert(at, a);
-        self.follow(keep);
+        self.follow(keep, true);
     }
 
-    /// `path` 항목이 보이면 커서를 그리로 옮긴다.
-    fn follow(&mut self, path: Option<PathBuf>) {
+    /// `path` 항목이 보이면 커서를 그리로 옮긴다. `keep_row`면 커서가 화면의 같은 줄에 머물게 한다.
+    fn follow(&mut self, path: Option<PathBuf>, keep_row: bool) {
         if let Some(path) = path {
             if let Some(pos) = self
                 .visible()
@@ -142,7 +197,7 @@ impl App {
                 .position(|&i| self.items[i].path == path)
             {
                 // 커서가 화면에서 같은 줄에 머물도록 위쪽 삽입만큼 화면도 내린다.
-                if pos > self.cursor {
+                if keep_row && pos > self.cursor {
                     self.offset += pos - self.cursor;
                 }
                 self.cursor = pos;
@@ -157,7 +212,8 @@ impl App {
             .into_iter()
             .filter(|a| a.bytes >= self.min_size)
             .collect();
-        self.items.sort_by(compare);
+        let sort = self.sort;
+        self.items.sort_by(|a, b| sort.compare(a, b));
         self.clamp();
     }
 
@@ -213,8 +269,73 @@ impl App {
             KeyCode::Home | KeyCode::Char('g') => self.move_to(0),
             KeyCode::End | KeyCode::Char('G') => self.move_to(usize::MAX),
             KeyCode::Char('R') => self.rescan_requested = true,
+            KeyCode::Char(' ') => self.toggle_current(),
+            KeyCode::Char('a') => self.select_stale(),
+            KeyCode::Char('x') => {
+                self.auto_select = false;
+                self.selected.clear();
+            }
+            KeyCode::Tab => self.switch_tab(1),
+            KeyCode::BackTab => self.switch_tab(-1),
+            KeyCode::Char(c @ '1'..='6') => {
+                let i = c as usize - '1' as usize;
+                self.set_tab(tab_order()[i]);
+            }
+            KeyCode::Char('s') => self.cycle_sort(),
             _ => {}
         }
+    }
+
+    /// 커서 행 선택 토글.
+    fn toggle_current(&mut self) {
+        let Some(path) = self.current().map(|a| a.path.clone()) else {
+            return;
+        };
+        self.auto_select = false;
+        if !self.selected.remove(&path) {
+            self.selected.insert(path);
+        }
+    }
+
+    /// 현재 탭의 오래된 항목을 모두 선택에 더한다.
+    fn select_stale(&mut self) {
+        self.auto_select = false;
+        let stale: Vec<PathBuf> = self
+            .visible()
+            .into_iter()
+            .map(|i| &self.items[i])
+            .filter(|a| a.status == Status::Stale)
+            .map(|a| a.path.clone())
+            .collect();
+        self.selected.extend(stale);
+    }
+
+    fn switch_tab(&mut self, delta: isize) {
+        let tabs = tab_order();
+        let now = tabs.iter().position(|&t| t == self.tab).unwrap_or(0);
+        let next = (now as isize + delta).rem_euclid(tabs.len() as isize) as usize;
+        self.set_tab(tabs[next]);
+    }
+
+    /// 탭을 바꾸면 목록 맨 위부터 보여준다.
+    pub fn set_tab(&mut self, tab: Option<Kind>) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.cursor = 0;
+        self.offset = 0;
+        self.cursor_touched = false;
+        self.clamp();
+    }
+
+    /// 정렬 기준을 바꾼다. 커서는 가리키던 항목을 따라간다.
+    fn cycle_sort(&mut self) {
+        let keep = self.current().map(|c| c.path.clone());
+        self.sort = self.sort.next();
+        let sort = self.sort;
+        self.items.sort_by(|a, b| sort.compare(a, b));
+        self.follow(keep, false);
     }
 
     fn move_by(&mut self, delta: isize) {
@@ -241,9 +362,16 @@ impl App {
     }
 }
 
-/// 목록 순서: 크기 큰 순, 같으면 경로순.
-fn compare(a: &Artifact, b: &Artifact) -> Ordering {
-    b.bytes.cmp(&a.bytes).then_with(|| a.path.cmp(&b.path))
+/// 탭 순서: `All` 다음 종류들. 숫자 키 `1`~`6`과 같다.
+pub fn tab_order() -> [Option<Kind>; 6] {
+    [
+        None,
+        Some(Kind::ALL[0]),
+        Some(Kind::ALL[1]),
+        Some(Kind::ALL[2]),
+        Some(Kind::ALL[3]),
+        Some(Kind::ALL[4]),
+    ]
 }
 
 #[cfg(test)]
@@ -477,5 +605,189 @@ mod scan_event_tests {
         assert_eq!(app.scan.roots, 2);
         assert!(app.is_scanning());
         assert_eq!(app.freed, 42);
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use std::time::Duration;
+
+    const DAY: u64 = 86_400;
+
+    fn now() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1000 * DAY)
+    }
+
+    fn item(name: &str, kind: Kind, bytes: u64, age: Option<u64>) -> Artifact {
+        let status = match age {
+            Some(0..=3) => Status::Active,
+            Some(31..) => Status::Stale,
+            _ => Status::Normal,
+        };
+        Artifact {
+            path: PathBuf::from(format!("/p/{name}")),
+            kind,
+            bytes,
+            top_children: vec![],
+            project_modified: age.map(|d| now() - Duration::from_secs(d * DAY)),
+            status,
+            rebuild: String::new(),
+        }
+    }
+
+    fn app() -> App {
+        let mut app = App::new(now(), None, 3, 30, 0);
+        app.set_viewport(10);
+        app.start_scan(1, now());
+        for a in [
+            item("big-stale", Kind::Target, 900, Some(60)),
+            item("mid-active", Kind::NodeModules, 500, Some(1)),
+            item("small-stale", Kind::NodeModules, 100, Some(45)),
+            item("normal", Kind::Venv, 300, Some(10)),
+            item("unknown", Kind::Target, 50, None),
+        ] {
+            app.apply(ScanEvent::Found(a));
+        }
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn sel(app: &App) -> Vec<String> {
+        let mut v: Vec<String> = app
+            .selected
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    fn order(app: &App) -> Vec<String> {
+        app.visible()
+            .into_iter()
+            .map(|i| {
+                app.items[i]
+                    .path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stale_items_preselected_during_scan() {
+        let app = app();
+        assert_eq!(sel(&app), ["big-stale", "small-stale"]);
+    }
+
+    #[test]
+    fn manual_change_stops_auto_select() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.selected.is_empty());
+        app.apply(ScanEvent::Found(item(
+            "late-stale",
+            Kind::Target,
+            10,
+            Some(90),
+        )));
+        assert!(app.selected.is_empty());
+    }
+
+    #[test]
+    fn space_toggles_cursor_row() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char(' ')); // big-stale 해제
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char(' ')); // mid-active 선택
+        assert_eq!(sel(&app), ["mid-active", "small-stale"]);
+        let total: u64 = app.selected_items().map(|a| a.bytes).sum();
+        assert_eq!(total, 600);
+    }
+
+    #[test]
+    fn select_stale_uses_current_tab() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('x'));
+        press(&mut app, KeyCode::Char('3')); // node_modules
+        press(&mut app, KeyCode::Char('a'));
+        assert_eq!(sel(&app), ["small-stale"]);
+    }
+
+    #[test]
+    fn tabs_filter_and_cycle() {
+        let mut app = app();
+        assert_eq!(app.visible().len(), 5);
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.tab, Some(Kind::Target));
+        assert_eq!(order(&app), ["big-stale", "unknown"]);
+        assert_eq!(app.total(app.tab), 950);
+        press(&mut app, KeyCode::BackTab);
+        press(&mut app, KeyCode::BackTab);
+        assert_eq!(app.tab, Some(Kind::Next));
+        assert!(app.visible().is_empty());
+        assert!(app.current().is_none());
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.tab, None);
+        press(&mut app, KeyCode::Char('4'));
+        assert_eq!(app.tab, Some(Kind::Venv));
+        assert_eq!(order(&app), ["normal"]);
+    }
+
+    #[test]
+    fn tab_switch_resets_cursor() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('G'));
+        press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn sort_cycles_and_cursor_follows() {
+        let mut app = app();
+        press(&mut app, KeyCode::Down); // mid-active
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.sort, SortKey::Oldest);
+        assert_eq!(
+            order(&app),
+            [
+                "big-stale",
+                "small-stale",
+                "normal",
+                "mid-active",
+                "unknown"
+            ]
+        );
+        assert_eq!(app.current().unwrap().path, PathBuf::from("/p/mid-active"));
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.sort, SortKey::Path);
+        assert_eq!(
+            order(&app),
+            [
+                "big-stale",
+                "mid-active",
+                "normal",
+                "small-stale",
+                "unknown"
+            ]
+        );
+        assert_eq!(app.current().unwrap().path, PathBuf::from("/p/mid-active"));
+        press(&mut app, KeyCode::Char('s'));
+        assert_eq!(app.sort, SortKey::Size);
+    }
+
+    #[test]
+    fn insert_respects_current_sort() {
+        let mut app = app();
+        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Char('s')); // 경로순
+        app.apply(ScanEvent::Found(item("aaa", Kind::Target, 1, Some(5))));
+        assert_eq!(order(&app)[0], "aaa");
     }
 }

@@ -1,4 +1,4 @@
-//! 종류별 탭 한 줄 (SPEC 6.2). 4단계에서는 표시만 한다.
+//! 종류별 탭 한 줄 (SPEC 6.2).
 
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -7,18 +7,13 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use super::theme;
-use crate::app::App;
+use crate::app::{tab_order, App};
 use crate::model::Kind;
 use crate::scan::size::human;
 
-/// 탭 순서: `All` 다음 종류들.
-pub fn tab_list() -> Vec<Option<Kind>> {
-    std::iter::once(None).chain(Kind::ALL.map(Some)).collect()
-}
-
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let mut spans = Vec::new();
-    for tab in tab_list() {
+    for tab in tab_order() {
         let label = tab.map_or("All", Kind::label);
         let text = format!(" {label} {} ", human(app.total(tab)));
         let style = if tab == app.tab {
@@ -33,7 +28,10 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let key = Style::new().fg(theme::TITLE);
     let right = Line::from(vec![
         Span::styled("[a]", key),
-        Span::styled(" 30일 넘은 것 선택  ", Style::new().fg(theme::TEXT)),
+        Span::styled(
+            format!(" {}일 넘은 것 선택  ", app.stale_days),
+            Style::new().fg(theme::TEXT),
+        ),
         Span::styled("[x]", key),
         Span::styled(" 해제 ", Style::new().fg(theme::TEXT_DIM)),
     ]);

@@ -10,12 +10,16 @@ use super::theme;
 use crate::app::App;
 use crate::scan::size::human;
 
-const HINT: &str = "Space로 선택 · 30일 넘게 안 건드린 폴더는 a로 한 번에 골라요";
-
 pub fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     let left = match &app.message {
         Some(m) => Span::styled(m.clone(), Style::new().fg(theme::OK)),
-        None => Span::styled(HINT, Style::new().fg(theme::TEXT_DIM)),
+        None => Span::styled(
+            format!(
+                "Space로 선택 · {}일 넘게 안 건드린 폴더는 미리 골라뒀어요",
+                app.stale_days
+            ),
+            Style::new().fg(theme::TEXT_DIM),
+        ),
     };
 
     let (count, bytes) = app

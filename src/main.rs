@@ -8,7 +8,7 @@ use crossterm::event::{self, Event};
 use ratatui::layout::Rect;
 use serde::Serialize;
 
-use sweep::app::App;
+use sweep::app::{App, StatusMessage};
 use sweep::config::{self, CliOverrides, Config, FileConfig};
 use sweep::model::{self, Artifact, Child, Kind, Status};
 use sweep::scan::{self, ScanOptions};
@@ -109,8 +109,17 @@ fn event_loop(
             app.apply(event);
         }
 
+        if let Some(path) = app.reveal_request.take() {
+            if let Err(e) = reveal_in_finder(&path) {
+                app.message = Some(StatusMessage::warn(format!(
+                    "⚠ Finder에서 열지 못했어요: {e}"
+                )));
+            }
+        }
+
         let size = terminal.size()?;
         app.set_viewport(ui::list_rows(Rect::new(0, 0, size.width, size.height)));
+        app.set_detail_visible(size.width >= ui::DETAIL_MIN_WIDTH);
         terminal.draw(|frame| ui::draw(frame, app))?;
         app.tick = app.tick.wrapping_add(1);
 
@@ -127,6 +136,25 @@ fn event_loop(
         }
     }
     Ok(())
+}
+
+/// Finder에서 경로를 선택한 상태로 보여준다 (`open -R`). macOS 전용.
+#[cfg(target_os = "macos")]
+fn reveal_in_finder(path: &std::path::Path) -> Result<()> {
+    let status = std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    anyhow::ensure!(status.success(), "open -R 실패 ({status})");
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn reveal_in_finder(_path: &std::path::Path) -> Result<()> {
+    anyhow::bail!("Finder 열기는 macOS에서만 돼요")
 }
 
 /// `--json`: 스캔만 하고 SPEC 11장 형식으로 출력한다. 읽지 못한 폴더는 stderr에 알린다.
@@ -196,6 +224,7 @@ mod tests {
             top_children: vec![Child {
                 name: "debug".into(),
                 bytes: 15_998_753_587,
+                path: Some(PathBuf::from("/Users/me/dev/gitglance/target/debug")),
             }],
             project_modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_207_460)),
             status: Status::Active,

@@ -58,6 +58,9 @@ pub enum Status {
 pub struct Child {
     pub name: String,
     pub bytes: u64,
+    /// 그 하위 폴더의 전체 경로 (Finder에서 열기용). `기타`는 `None`. JSON에는 넣지 않는다.
+    #[serde(skip)]
+    pub path: Option<PathBuf>,
 }
 
 /// 찾은 산출물 폴더 하나.

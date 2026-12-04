@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use jwalk::WalkDir;
@@ -47,7 +47,8 @@ pub struct SizeReport {
 pub fn measure(path: &Path, kind: Kind, seen: &InodeSet) -> SizeReport {
     let mut total = 0u64;
     let mut groups: HashMap<String, u64> = HashMap::new();
-    let mut group_is_dir: HashSet<String> = HashSet::new();
+    // 그룹 이름 → 그 폴더 경로. 폴더가 아닌 그룹(직속 파일)은 여기에 없다.
+    let mut group_dir: HashMap<String, PathBuf> = HashMap::new();
 
     let walk = WalkDir::new(path)
         .follow_links(false)
@@ -68,7 +69,9 @@ pub fn measure(path: &Path, kind: Kind, seen: &InodeSet) -> SizeReport {
             continue;
         };
         if entry.depth == depth && entry.file_type.is_dir() {
-            group_is_dir.insert(name.clone());
+            group_dir
+                .entry(name.clone())
+                .or_insert_with(|| full.clone());
         }
         *groups.entry(name).or_default() += bytes;
     }
@@ -76,8 +79,15 @@ pub fn measure(path: &Path, kind: Kind, seen: &InodeSet) -> SizeReport {
     // 폴더가 아닌 그룹(직속 파일)은 기타로 간다.
     let mut dirs: Vec<Child> = groups
         .into_iter()
-        .filter(|(name, bytes)| *bytes > 0 && group_is_dir.contains(name))
-        .map(|(name, bytes)| Child { name, bytes })
+        .filter(|(_, bytes)| *bytes > 0)
+        .filter_map(|(name, bytes)| {
+            let path = group_dir.get(&name)?.clone();
+            Some(Child {
+                name,
+                bytes,
+                path: Some(path),
+            })
+        })
         .collect();
     dirs.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
     dirs.truncate(TOP_N);
@@ -87,6 +97,7 @@ pub fn measure(path: &Path, kind: Kind, seen: &InodeSet) -> SizeReport {
         dirs.push(Child {
             name: OTHER.to_string(),
             bytes: other,
+            path: None,
         });
     }
 
@@ -273,6 +284,11 @@ mod tests {
         let r = measure(&v, Kind::Venv, &InodeSet::new());
         let names: Vec<&str> = r.top_children.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["torch", "numpy", OTHER]);
+        assert_eq!(
+            r.top_children[0].path.as_deref(),
+            Some(sp.join("torch").as_path())
+        );
+        assert_eq!(r.top_children[2].path, None);
         let sum: u64 = r.top_children.iter().map(|c| c.bytes).sum();
         assert_eq!(sum, r.bytes);
     }

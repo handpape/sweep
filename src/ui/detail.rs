@@ -8,7 +8,7 @@ use ratatui::Frame;
 use unicode_width::UnicodeWidthStr;
 
 use super::{age_long, bar, fit_back, split_path, status_color, table, theme};
-use crate::app::App;
+use crate::app::{App, Focus};
 use crate::model::Status;
 use crate::scan::size::human;
 
@@ -17,7 +17,11 @@ const PART_BAR_W: usize = 10;
 const PART_SIZE_W: usize = 8;
 
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
-    let block = table::block("상세".into()).padding(Padding::horizontal(1));
+    let focused = app.focus == Focus::Detail;
+    let mut block = table::block("상세".into()).padding(Padding::horizontal(1));
+    if focused {
+        block = block.border_style(Style::new().fg(theme::ACCENT));
+    }
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let Some(a) = app.current() else { return };
@@ -70,18 +74,29 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     }
     if !a.top_children.is_empty() {
         lines.push(Line::default());
-        lines.push(Line::styled("안쪽 크기", dim));
+        lines.push(Line::styled(
+            if focused {
+                "안쪽 크기 · o Finder에서 열기"
+            } else {
+                "안쪽 크기 · Enter로 고르기"
+            },
+            dim,
+        ));
         let name_w = (inner.width as usize).saturating_sub(PART_BAR_W + PART_SIZE_W + 2);
-        for c in &a.top_children {
+        for (i, c) in a.top_children.iter().enumerate() {
             let (full, empty) = bar(c.bytes, a.bytes, PART_BAR_W);
             let name = fit_back(&c.name, name_w);
             let pad = name_w.saturating_sub(name.width());
-            lines.push(Line::from(vec![
+            let mut row = Line::from(vec![
                 Span::raw(format!("{name}{} ", " ".repeat(pad))),
                 Span::styled(full, Style::new().fg(theme::ACCENT)),
                 Span::styled(empty, Style::new().fg(theme::PANEL_BORDER)),
                 Span::raw(format!(" {:>w$}", human(c.bytes), w = PART_SIZE_W)),
-            ]));
+            ]);
+            if app.focused_child() == Some(i) {
+                row = row.style(Style::new().bg(theme::CURSOR_BG).fg(theme::TEXT_BRIGHT));
+            }
+            lines.push(row);
         }
     }
 

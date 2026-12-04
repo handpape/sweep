@@ -40,6 +40,7 @@ fn item(path: &str, kind: Kind, bytes: u64, age_days: u64, children: &[(&str, u6
             .map(|(n, b)| Child {
                 name: n.to_string(),
                 bytes: *b,
+                path: (*n != "기타").then(|| PathBuf::from(path).join(n)),
             })
             .collect(),
         project_modified: Some(now() - Duration::from_secs(age_days * DAY)),
@@ -138,6 +139,7 @@ fn demo_app() -> App {
 fn render(app: &mut App, w: u16, h: u16) -> Terminal<TestBackend> {
     let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
     app.set_viewport(ui::list_rows(ratatui::layout::Rect::new(0, 0, w, h)));
+    app.set_detail_visible(w >= ui::DETAIL_MIN_WIDTH);
     terminal.draw(|f| ui::draw(f, app)).unwrap();
     terminal
 }
@@ -192,6 +194,55 @@ fn tab_and_sort_change_title() {
     let text = render(&mut app, 120, 40).backend().to_string();
     assert!(text.contains("오래된 순 · 2개"), "{text}");
     assert!(!text.contains("gitglance"), "{text}");
+}
+
+#[test]
+fn detail_focus_highlights_and_hints() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = demo_app();
+    render(&mut app, 120, 40);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    app.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+    let terminal = render(&mut app, 120, 40);
+    let text = terminal.backend().to_string();
+    assert!(text.contains("안쪽 크기 · o Finder에서 열기"), "{text}");
+    assert!(text.contains("Enter/Esc 목록으로"), "{text}");
+    // 두 번째 하위 폴더(release) 줄에 커서 배경이 칠해진다.
+    let buf = terminal.backend().buffer();
+    let row = (0..40)
+        .find(|&y| {
+            (0..120)
+                .map(|x| buf[(x, y)].symbol())
+                .collect::<String>()
+                .contains("release")
+        })
+        .unwrap();
+    assert_eq!(buf[(100, row)].bg, sweep::ui::theme::CURSOR_BG);
+}
+
+#[test]
+fn resizing_keeps_layout_sane() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = demo_app();
+    render(&mut app, 120, 40);
+    app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    // 넓게 → 좁게 → 다시 넓게. 좁아지면 상세가 사라지고 포커스는 목록으로.
+    for (w, h) in [
+        (200, 60),
+        (100, 30),
+        (99, 30),
+        (60, 12),
+        (140, 45),
+        (120, 40),
+    ] {
+        let terminal = render(&mut app, w, h);
+        let text = terminal.backend().to_string();
+        assert_eq!(text.contains("상세"), w >= 100, "{w}x{h}\n{text}");
+        assert!(text.contains("크기순"), "{w}x{h}\n{text}");
+        if w < 100 {
+            assert_eq!(app.focus, sweep::app::Focus::List);
+        }
+    }
 }
 
 #[test]

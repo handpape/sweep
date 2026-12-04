@@ -7,6 +7,8 @@ use std::time::{Duration, SystemTime};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
+#[cfg(test)]
+use crate::model::Child;
 use crate::model::{Artifact, Kind, ScanEvent, Status};
 
 /// 목록 정렬 기준. `s`로 순환한다.
@@ -54,6 +56,39 @@ impl SortKey {
     }
 }
 
+/// 키 입력을 받는 패널.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Focus {
+    #[default]
+    List,
+    /// 상세 패널의 "안쪽 크기". ↑↓로 하위 폴더를 고른다.
+    Detail,
+}
+
+/// 상태줄 왼쪽 문구.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusMessage {
+    pub text: String,
+    /// 경고면 주황, 아니면 초록.
+    pub warn: bool,
+}
+
+impl StatusMessage {
+    pub fn ok(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            warn: false,
+        }
+    }
+
+    pub fn warn(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            warn: true,
+        }
+    }
+}
+
 /// 스캔 진행 상태 (헤더에 표시).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ScanInfo {
@@ -87,7 +122,14 @@ pub struct App {
     /// 이번 세션에서 확보한 바이트.
     pub freed: u64,
     /// 상태줄 왼쪽에 보여줄 마지막 동작 결과.
-    pub message: Option<String>,
+    pub message: Option<StatusMessage>,
+    pub focus: Focus,
+    /// 상세 패널 "안쪽 크기"에서 고른 항목.
+    pub child_cursor: usize,
+    /// 상세 패널이 화면에 보이는지 (가로 100칸 이상). 메인 루프가 정해 준다.
+    pub detail_visible: bool,
+    /// `o`를 눌렀다. 메인 루프가 Finder에서 이 경로를 보여주고 비운다.
+    pub reveal_request: Option<PathBuf>,
     /// 작업 시각을 `2d ago`로 바꿀 때 기준 시각.
     pub now: SystemTime,
     /// 경로를 `~/...`로 줄여 보여줄 때 쓴다.
@@ -123,6 +165,10 @@ impl App {
             scan: ScanInfo::default(),
             freed: 0,
             message: None,
+            focus: Focus::List,
+            child_cursor: 0,
+            detail_visible: true,
+            reveal_request: None,
             now,
             home,
             active_days,
@@ -147,6 +193,8 @@ impl App {
             ..ScanInfo::default()
         };
         self.message = None;
+        self.focus = Focus::List;
+        self.child_cursor = 0;
         self.now = now;
         self.rescan_requested = false;
     }
@@ -252,8 +300,19 @@ impl App {
         self.clamp();
     }
 
+    /// 상세 패널이 숨겨지면 포커스를 목록으로 돌린다.
+    pub fn set_detail_visible(&mut self, visible: bool) {
+        self.detail_visible = visible;
+        if !visible {
+            self.focus = Focus::List;
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) {
         if key.kind == KeyEventKind::Release {
+            return;
+        }
+        if self.focus == Focus::Detail && self.handle_detail_key(key.code) {
             return;
         }
         let page = self.viewport.saturating_sub(1).max(1);
@@ -282,8 +341,50 @@ impl App {
                 self.set_tab(tab_order()[i]);
             }
             KeyCode::Char('s') => self.cycle_sort(),
+            KeyCode::Enter => self.focus_detail(),
+            KeyCode::Char('o') => self.reveal_request = self.current().map(|a| a.path.clone()),
             _ => {}
         }
+    }
+
+    /// 상세 패널에 포커스가 있을 때의 키. 처리했으면 `true`.
+    fn handle_detail_key(&mut self, code: KeyCode) -> bool {
+        let len = self.current().map_or(0, |a| a.top_children.len());
+        match code {
+            KeyCode::Enter | KeyCode::Esc => self.focus = Focus::List,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.child_cursor = (self.child_cursor + 1).min(len.saturating_sub(1))
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.child_cursor = self.child_cursor.saturating_sub(1)
+            }
+            KeyCode::Home | KeyCode::Char('g') => self.child_cursor = 0,
+            KeyCode::End | KeyCode::Char('G') => self.child_cursor = len.saturating_sub(1),
+            KeyCode::Char('o') => {
+                // `기타`처럼 경로가 없는 항목이면 산출물 폴더를 보여준다.
+                let current = self.current();
+                self.reveal_request = current
+                    .and_then(|a| a.top_children.get(self.child_cursor))
+                    .and_then(|c| c.path.clone())
+                    .or_else(|| current.map(|a| a.path.clone()));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// `Enter`: 상세 패널이 보이고 안쪽 크기가 있으면 그리로 포커스를 옮긴다.
+    fn focus_detail(&mut self) {
+        let has_children = self.current().is_some_and(|a| !a.top_children.is_empty());
+        if self.detail_visible && has_children {
+            self.focus = Focus::Detail;
+            self.child_cursor = 0;
+        }
+    }
+
+    /// 상세 패널에서 고른 하위 항목 (포커스가 있을 때만).
+    pub fn focused_child(&self) -> Option<usize> {
+        (self.focus == Focus::Detail).then_some(self.child_cursor)
     }
 
     /// 커서 행 선택 토글.
@@ -323,6 +424,7 @@ impl App {
             return;
         }
         self.tab = tab;
+        self.focus = Focus::List;
         self.cursor = 0;
         self.offset = 0;
         self.cursor_touched = false;
@@ -789,5 +891,120 @@ mod selection_tests {
         press(&mut app, KeyCode::Char('s')); // 경로순
         app.apply(ScanEvent::Found(item("aaa", Kind::Target, 1, Some(5))));
         assert_eq!(order(&app)[0], "aaa");
+    }
+}
+
+#[cfg(test)]
+mod detail_tests {
+    use super::*;
+
+    fn with_children() -> App {
+        let mut app = App::new(SystemTime::UNIX_EPOCH, None, 3, 30, 0);
+        app.set_viewport(10);
+        let child = |n: &str, b: u64, p: Option<&str>| Child {
+            name: n.into(),
+            bytes: b,
+            path: p.map(PathBuf::from),
+        };
+        app.set_items(vec![
+            Artifact {
+                path: PathBuf::from("/p/a/target"),
+                kind: Kind::Target,
+                bytes: 900,
+                top_children: vec![
+                    child("debug", 600, Some("/p/a/target/debug")),
+                    child("release", 200, Some("/p/a/target/release")),
+                    child("기타", 100, None),
+                ],
+                project_modified: None,
+                status: Status::Normal,
+                rebuild: String::new(),
+            },
+            Artifact {
+                path: PathBuf::from("/p/b/.next"),
+                kind: Kind::Next,
+                bytes: 100,
+                top_children: vec![],
+                project_modified: None,
+                status: Status::Normal,
+                rebuild: String::new(),
+            },
+        ]);
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    #[test]
+    fn enter_toggles_detail_focus() {
+        let mut app = with_children();
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.focus, Focus::Detail);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.child_cursor, 2);
+        assert_eq!(app.cursor, 0, "목록 커서는 그대로");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.focus, Focus::List);
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.focus, Focus::List);
+    }
+
+    #[test]
+    fn enter_ignored_without_children_or_hidden_detail() {
+        let mut app = with_children();
+        press(&mut app, KeyCode::Down); // .next, 하위 없음
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.focus, Focus::List);
+
+        let mut app = with_children();
+        app.set_detail_visible(false);
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.focus, Focus::List);
+    }
+
+    #[test]
+    fn hiding_detail_returns_focus() {
+        let mut app = with_children();
+        press(&mut app, KeyCode::Enter);
+        app.set_detail_visible(false);
+        assert_eq!(app.focus, Focus::List);
+    }
+
+    #[test]
+    fn reveal_requests() {
+        let mut app = with_children();
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(
+            app.reveal_request.take(),
+            Some(PathBuf::from("/p/a/target"))
+        );
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(
+            app.reveal_request.take(),
+            Some(PathBuf::from("/p/a/target/release"))
+        );
+        press(&mut app, KeyCode::Char('G')); // 기타: 경로 없음 → 산출물 폴더
+        press(&mut app, KeyCode::Char('o'));
+        assert_eq!(
+            app.reveal_request.take(),
+            Some(PathBuf::from("/p/a/target"))
+        );
+    }
+
+    #[test]
+    fn other_keys_still_work_in_detail_focus() {
+        let mut app = with_children();
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.selected.contains(&PathBuf::from("/p/a/target")));
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Focus::List);
     }
 }

@@ -14,34 +14,31 @@ const DERIVED_DATA_SUFFIX: &str = "Library/Developer/Xcode/DerivedData";
 ///
 /// 심볼릭 링크나 폴더가 아닌 것은 대상이 아니다.
 pub fn detect(path: &Path) -> Option<Kind> {
+    // 탐색 중 모든 폴더에 불리므로, 파일 시스템을 읽기 전에 이름과 위치로 먼저 거른다.
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    let candidate = match name {
+        _ if is_derived_data_root(parent) => Kind::DerivedData,
+        "target" => Kind::Target,
+        "node_modules" => Kind::NodeModules,
+        ".venv" | "venv" | "env" => Kind::Venv,
+        ".next" => Kind::Next,
+        _ => return None,
+    };
     if !is_real_dir(path) {
         return None;
     }
-    let name = path.file_name()?.to_str()?;
-    let parent = path.parent()?;
 
-    match name {
-        "target"
-            if parent.join("Cargo.toml").is_file()
-                && (path.join("CACHEDIR.TAG").is_file()
-                    || path.join(".rustc_info.json").is_file()) =>
-        {
-            return Some(Kind::Target);
+    let ok = match candidate {
+        Kind::Target => {
+            parent.join("Cargo.toml").is_file()
+                && (path.join("CACHEDIR.TAG").is_file() || path.join(".rustc_info.json").is_file())
         }
-        "node_modules" if parent.join("package.json").is_file() => {
-            return Some(Kind::NodeModules);
-        }
-        ".venv" | "venv" | "env" if path.join("pyvenv.cfg").is_file() => {
-            return Some(Kind::Venv);
-        }
-        ".next" if parent.join("package.json").is_file() => return Some(Kind::Next),
-        _ => {}
-    }
-
-    if is_derived_data_root(parent) {
-        return Some(Kind::DerivedData);
-    }
-    None
+        Kind::NodeModules | Kind::Next => parent.join("package.json").is_file(),
+        Kind::Venv => path.join("pyvenv.cfg").is_file(),
+        Kind::DerivedData => true,
+    };
+    ok.then_some(candidate)
 }
 
 /// `path`가 `.../Library/Developer/Xcode/DerivedData`인지.

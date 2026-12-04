@@ -144,7 +144,6 @@ min_size = "10MB"
 active_days = 3
 stale_days = 30
 derived_data = true
-default_action = "trash"            # "trash" | "delete"
 ```
 
 ## 10. 색

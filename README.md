@@ -67,7 +67,6 @@ min_size = "10MB"                    # 이보다 작은 항목은 숨김 (KB/MB/
 active_days = 3                      # 이 기간 안에 작업한 프로젝트는 "작업 중" (삭제 시 경고)
 stale_days = 30                      # 이 기간보다 오래된 프로젝트는 "오래됨" (미리 선택)
 derived_data = true                  # Xcode DerivedData 스캔
-default_action = "trash"             # "trash" | "delete"
 ```
 
 ## 안전장치

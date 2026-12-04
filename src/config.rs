@@ -35,14 +35,6 @@ pub enum ConfigError {
     Days { active: u32, stale: u32 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DefaultAction {
-    #[default]
-    Trash,
-    Delete,
-}
-
 /// 설정 파일 그대로의 모양. 빠진 값은 `None`.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -53,7 +45,6 @@ pub struct FileConfig {
     pub active_days: Option<u32>,
     pub stale_days: Option<u32>,
     pub derived_data: Option<bool>,
-    pub default_action: Option<DefaultAction>,
 }
 
 impl FileConfig {
@@ -95,7 +86,6 @@ pub struct Config {
     pub active_days: u32,
     pub stale_days: u32,
     pub derived_data: bool,
-    pub default_action: DefaultAction,
     pub dry_run: bool,
 }
 
@@ -146,7 +136,6 @@ impl Config {
             active_days,
             stale_days,
             derived_data: !cli.no_derived_data && file.derived_data.unwrap_or(true),
-            default_action: file.default_action.unwrap_or_default(),
             dry_run: cli.dry_run,
         })
     }
@@ -216,7 +205,6 @@ mod tests {
         assert_eq!(c.active_days, 3);
         assert_eq!(c.stale_days, 30);
         assert!(c.derived_data);
-        assert_eq!(c.default_action, DefaultAction::Trash);
         assert!(!c.dry_run);
     }
 
@@ -229,7 +217,6 @@ mod tests {
             active_days = 2
             stale_days = 60
             derived_data = false
-            default_action = "delete"
         "#;
         let f = FileConfig::parse(text, Path::new("config.toml")).unwrap();
         let c = Config::resolve(f, CliOverrides::default(), Some(&home())).unwrap();
@@ -239,7 +226,6 @@ mod tests {
         assert_eq!(c.active_days, 2);
         assert_eq!(c.stale_days, 60);
         assert!(!c.derived_data);
-        assert_eq!(c.default_action, DefaultAction::Delete);
     }
 
     #[test]
@@ -282,8 +268,9 @@ mod tests {
             FileConfig::parse("unknown_key = 1", Path::new("c.toml")),
             Err(ConfigError::Parse { .. })
         ));
+        // default_action은 없앴다: Enter는 항상 휴지통, 영구 삭제는 확인 창의 D로만.
         assert!(matches!(
-            FileConfig::parse("default_action = \"shred\"", Path::new("c.toml")),
+            FileConfig::parse("default_action = \"delete\"", Path::new("c.toml")),
             Err(ConfigError::Parse { .. })
         ));
         let f = FileConfig::parse("min_size = \"lots\"", Path::new("c.toml")).unwrap();

@@ -76,7 +76,7 @@ pub fn measure(path: &Path, kind: Kind, seen: &InodeSet) -> SizeReport {
     // 폴더가 아닌 그룹(직속 파일)은 기타로 간다.
     let mut dirs: Vec<Child> = groups
         .into_iter()
-        .filter(|(name, _)| group_is_dir.contains(name))
+        .filter(|(name, bytes)| *bytes > 0 && group_is_dir.contains(name))
         .map(|(name, bytes)| Child { name, bytes })
         .collect();
     dirs.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
@@ -244,6 +244,20 @@ mod tests {
         assert_eq!(sum, r.bytes);
         // 기타에는 tmp 폴더와 직속 파일이 들어간다.
         assert!(r.top_children[3].bytes >= 150_000);
+    }
+
+    #[test]
+    fn empty_dirs_not_in_top_children() {
+        let d = TempDir::new().unwrap();
+        let t = d.path().join("target");
+        write(&t.join("debug/x"), 400_000);
+        fs::create_dir_all(t.join("tmp")).unwrap();
+        let r = measure(&t, Kind::Target, &InodeSet::new());
+        assert!(
+            r.top_children.iter().all(|c| c.bytes > 0),
+            "{:?}",
+            r.top_children
+        );
     }
 
     #[test]

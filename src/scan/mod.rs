@@ -56,7 +56,7 @@ impl ScanOptions {
     }
 
     /// 탐색할 루트들: ROOTS 다음에 DerivedData 루트.
-    fn all_roots(&self) -> Vec<PathBuf> {
+    pub fn all_roots(&self) -> Vec<PathBuf> {
         let mut roots = self.roots.clone();
         roots.extend(self.derived_data_root.clone());
         roots
@@ -204,7 +204,10 @@ pub fn collect(opts: &ScanOptions) -> ScanResult {
         match ev {
             ScanEvent::Found(a) => result.artifacts.push(a),
             ScanEvent::Error { path, message } => result.errors.push((path, message)),
-            ScanEvent::Done { dirs, .. } => result.dirs = dirs,
+            ScanEvent::Done { dirs, elapsed } => {
+                result.dirs = dirs;
+                result.elapsed = elapsed;
+            }
             ScanEvent::Progress { .. } => {}
         }
     }
@@ -220,6 +223,7 @@ pub struct ScanResult {
     pub artifacts: Vec<Artifact>,
     pub errors: Vec<(PathBuf, String)>,
     pub dirs: u64,
+    pub elapsed: std::time::Duration,
 }
 
 #[cfg(test)]

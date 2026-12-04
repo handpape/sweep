@@ -87,6 +87,9 @@ pub fn draw(frame: &mut Frame, app: &App) {
     if app.confirm_open {
         modal::draw(frame, area, app);
     }
+    if app.help_open {
+        modal::draw_help(frame, area, app);
+    }
 }
 
 // ---- 공용 문자열 도우미 ----

@@ -1,4 +1,4 @@
-//! 확인 창 (SPEC 6.6). 화면 가운데에 `Clear` 위에 그린다.
+//! 확인 창 (SPEC 6.6)과 `?` 도움말 팝업. 화면 가운데에 `Clear` 위에 그린다.
 
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -6,7 +6,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
 use ratatui::Frame;
 
-use super::theme;
+use super::{fit_front, split_path, theme};
 use crate::app::App;
 use crate::scan::size::human;
 
@@ -85,4 +85,84 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
         .flex(Flex::Center)
         .areas(row);
     cell
+}
+
+/// 도움말에 보여줄 단축키 (SPEC 7장).
+const HELP_KEYS: [(&str, &str); 16] = [
+    ("↑ ↓ / k j", "커서 이동"),
+    ("PgUp PgDn", "한 화면씩 이동"),
+    ("g / G", "처음 / 끝"),
+    ("Space", "커서 행 선택 토글"),
+    ("a", "오래된 항목 모두 선택 (현재 탭)"),
+    ("x", "선택 모두 해제"),
+    ("Tab / Shift+Tab, 1~6", "탭 이동"),
+    ("s", "정렬: 크기 → 오래된 순 → 경로"),
+    ("Enter", "상세의 안쪽 크기로 / 목록으로"),
+    ("o", "Finder에서 보기"),
+    ("d", "선택 항목 지우기 (확인 창)"),
+    ("  t / Enter", "휴지통으로 (되돌릴 수 있음)"),
+    ("  D", "영구 삭제"),
+    ("  n / Esc", "취소"),
+    ("R", "다시 스캔"),
+    ("q / Ctrl+C", "종료 (삭제 중이면 끝난 뒤)"),
+];
+const HELP_WIDTH: u16 = 76;
+const KEY_COL: usize = 22;
+
+pub fn draw_help(frame: &mut Frame, area: Rect, app: &App) {
+    let width = HELP_WIDTH.min(area.width);
+    let inner_w = width.saturating_sub(4) as usize;
+    let key_style = Style::new().fg(theme::TITLE);
+
+    let mut lines: Vec<Line> = HELP_KEYS
+        .iter()
+        .map(|(k, what)| {
+            Line::from(vec![
+                Span::styled(format!("{k:<KEY_COL$}"), key_style),
+                Span::raw(*what),
+            ])
+        })
+        .collect();
+
+    if !app.last_failures.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::styled(
+            format!("마지막 삭제에서 {}개 실패", app.last_failures.len()),
+            Style::new().fg(theme::ACCENT).add_modifier(Modifier::BOLD),
+        ));
+        // 팝업이 화면을 넘지 않게 들어갈 만큼만 보여준다 (실패 한 개에 두 줄).
+        let room = (area.height as usize).saturating_sub(lines.len() + 4) / 2;
+        let shown = app.last_failures.len().min(room.max(1));
+        for (path, reason) in app.last_failures.iter().take(shown) {
+            let (dir, name) = split_path(path, app.home.as_deref());
+            lines.push(Line::styled(
+                fit_front(&format!("{dir}{name}"), inner_w),
+                Style::new().fg(theme::TEXT),
+            ));
+            lines.push(Line::styled(
+                format!("  {reason}"),
+                Style::new().fg(theme::TEXT_DIM),
+            ));
+        }
+        if shown < app.last_failures.len() {
+            lines.push(Line::styled(
+                format!("… 외 {}개", app.last_failures.len() - shown),
+                Style::new().fg(theme::TEXT_DIM),
+            ));
+        }
+    }
+
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let popup = centered(area, width, height);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(theme::TITLE))
+        .padding(Padding::horizontal(1))
+        .style(Style::new().bg(theme::BG).fg(theme::TEXT))
+        .title(Line::from(Span::styled(
+            " 도움말 · 아무 키나 누르면 닫혀요 ",
+            Style::new().fg(theme::TITLE).add_modifier(Modifier::BOLD),
+        )));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(Paragraph::new(lines).block(block), popup);
 }

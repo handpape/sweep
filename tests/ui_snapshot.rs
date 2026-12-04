@@ -274,6 +274,41 @@ fn deleting_status_line() {
 }
 
 #[test]
+fn help_popup_with_failures_120x40() {
+    let mut app = demo_app();
+    app.last_failures = vec![
+        (
+            PathBuf::from("/Users/me/dev/keybar/target"),
+            "더 이상 target 판정 규칙에 맞지 않아요".into(),
+        ),
+        (
+            PathBuf::from("/Users/me/dev/team-tasks/.next"),
+            "심볼릭 링크예요".into(),
+        ),
+    ];
+    app.help_open = true;
+    let terminal = render(&mut app, 120, 40);
+    insta::assert_snapshot!(terminal.backend());
+}
+
+#[test]
+fn empty_state_message() {
+    let mut app = App::new(now(), None, 3, 30, 10 * MB);
+    app.scan.elapsed = Some(Duration::from_secs(1));
+    // min_size보다 작은 항목만 있으면 빈 상태다.
+    app.set_items(vec![item(
+        "/x/tiny/node_modules",
+        Kind::NodeModules,
+        MB,
+        40,
+        &[],
+    )]);
+    let text = render(&mut app, 120, 40).backend().to_string();
+    assert!(text.contains("깨끗해요. 지울 게 없어요."), "{text}");
+    assert!(text.contains("크기순 · 0개"), "{text}");
+}
+
+#[test]
 fn tiny_terminal_does_not_panic() {
     let mut app = demo_app();
     for (w, h) in [(1, 1), (20, 5), (99, 8), (100, 6)] {
@@ -281,6 +316,12 @@ fn tiny_terminal_does_not_panic() {
     }
     app.confirm_open = true;
     for (w, h) in [(1, 1), (20, 5), (40, 4), (99, 8)] {
+        render(&mut app, w, h);
+    }
+    app.confirm_open = false;
+    app.help_open = true;
+    app.last_failures = vec![(PathBuf::from("/a/b"), "x".into()); 30];
+    for (w, h) in [(1, 1), (20, 5), (40, 4), (99, 8), (120, 40)] {
         render(&mut app, w, h);
     }
 }

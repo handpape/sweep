@@ -156,6 +156,8 @@ pub struct App {
     pub last_failures: Vec<(PathBuf, String)>,
     /// `--dry-run`. 확인 창과 결과 문구에 표시한다.
     pub dry_run: bool,
+    /// `?` 도움말 팝업이 열려 있는지.
+    pub help_open: bool,
     /// 작업 시각을 `2d ago`로 바꿀 때 기준 시각.
     pub now: SystemTime,
     /// 경로를 `~/...`로 줄여 보여줄 때 쓴다.
@@ -203,6 +205,7 @@ impl App {
             quit_after_delete: false,
             last_failures: Vec::new(),
             dry_run: false,
+            help_open: false,
             now,
             home,
             active_days,
@@ -352,6 +355,11 @@ impl App {
             self.request_quit();
             return;
         }
+        if self.help_open {
+            // 도움말은 아무 키로나 닫는다. q는 종료로 이어지지 않게 닫기만 한다.
+            self.help_open = false;
+            return;
+        }
         if self.confirm_open {
             self.handle_confirm_key(key.code);
             return;
@@ -375,6 +383,7 @@ impl App {
             }
             KeyCode::Char('R') => self.rescan_requested = true,
             KeyCode::Char('d') => self.open_confirm(),
+            KeyCode::Char('?') => self.help_open = true,
             KeyCode::Char(' ') => self.toggle_current(),
             KeyCode::Char('a') => self.select_stale(),
             KeyCode::Char('x') => {
@@ -1363,5 +1372,22 @@ mod delete_flow_tests {
         let mut app = app();
         app.start_scan(1, SystemTime::UNIX_EPOCH);
         assert!(app.found.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+
+    #[test]
+    fn question_mark_opens_and_any_key_closes() {
+        let mut app = App::new(SystemTime::UNIX_EPOCH, None, 3, 30, 0);
+        app.handle_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT));
+        assert!(app.help_open);
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(!app.help_open);
+        assert!(!app.should_quit, "도움말을 닫는 q는 종료하지 않는다");
+        app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE));
+        assert!(app.should_quit);
     }
 }

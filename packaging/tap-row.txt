@@ -1,0 +1,1 @@
+개발 프로젝트의 빌드 산출물·의존성 폴더(target, node_modules, .venv, DerivedData)를 찾아 정리하는 TUI

@@ -14,7 +14,15 @@
 
 ## 설치
 
-Rust(stable)가 필요합니다.
+```bash
+brew tap handpape/tap
+brew trust handpape/tap      # 최근 Homebrew 는 외부 tap 을 신뢰해야 설치된다
+brew install sweep
+```
+
+업데이트는 `brew update && brew upgrade sweep`, 삭제는 `brew uninstall sweep`.
+
+소스에서 직접 설치하려면 Rust(stable)가 필요합니다.
 
 ```sh
 cargo install --path .

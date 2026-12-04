@@ -2,6 +2,9 @@
 name = "sweep"
 version = "0.1.0"
 edition = "2021"
+description = "Find and clean build folders: target, node_modules, .venv, DerivedData"
+license = "MIT"
+repository = "https://github.com/handpape/sweep"
 
 [dependencies]
 anyhow = "1.0.105"

@@ -1,0 +1,55 @@
+# 태그(v*)를 push 하면 macOS 용 실행 파일 두 개(Apple Silicon, Intel)를 빌드해 GitHub 릴리스에 올린다.
+# Homebrew formula 는 이 파일들을 받아 설치한다 (사용자 Mac 에서 Rust 빌드 없음).
+# 앱 이름은 Cargo.toml 의 [package] name 에서 읽는다 — 앱마다 고칠 곳 없음. (rust-brew-release 스킬)
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "이미 있는 태그를 다시 빌드 (예: v0.1.1)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: App name
+        run: echo "APP=$(sed -n 's/^name = "\(.*\)"/\1/p' Cargo.toml | head -1)" >> "$GITHUB_ENV"
+
+      - name: Rust targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Build
+        run: |
+          mkdir -p dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "$target"
+            name="$APP-$TAG-$target"
+            tar -czf "dist/$name.tar.gz" -C "target/$target/release" "$APP"
+            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          done
+          # 실행 파일이 맞는 CPU 용인지, macOS 기본 라이브러리만 쓰는지
+          file target/*/release/"$APP"
+          otool -L target/x86_64-apple-darwin/release/"$APP"
+          ./target/aarch64-apple-darwin/release/"$APP" --version
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$TAG" >/dev/null 2>&1 || \
+            gh release create "$TAG" --verify-tag --title "$APP ${TAG#v}" \
+              --notes "Install: \`brew tap handpape/tap && brew trust handpape/tap && brew install $APP\`"
+          gh release upload "$TAG" dist/* --clobber

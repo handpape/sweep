@@ -10,6 +10,9 @@ use super::{theme, thousands};
 use crate::app::App;
 use crate::scan::size::human;
 
+/// 100ms마다 한 칸씩 돈다.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
 pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
     let mut left = vec![
         Span::styled(
@@ -36,12 +39,26 @@ pub fn draw(frame: &mut Frame, area: Rect, app: &App) {
             ));
         }
         None => {
-            left.push(Span::styled("⠋ scanning… ", Style::new().fg(theme::ACCENT)));
+            let spin = SPINNER[(app.tick % SPINNER.len() as u64) as usize];
             left.push(Span::styled(
-                format!("{} dirs", thousands(app.scan.dirs)),
+                format!("{spin} scanning… "),
+                Style::new().fg(theme::ACCENT),
+            ));
+            left.push(Span::styled(
+                format!(
+                    "{} dirs · {}개 찾음",
+                    thousands(app.scan.dirs),
+                    app.items.len()
+                ),
                 dim,
             ));
         }
+    }
+    if app.scan.errors > 0 {
+        left.push(Span::styled(
+            format!(" · ⚠ {}개 못 읽음", thousands(app.scan.errors as u64)),
+            Style::new().fg(theme::ACCENT),
+        ));
     }
 
     let bold = Modifier::BOLD;

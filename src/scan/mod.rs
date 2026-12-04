@@ -1,6 +1,7 @@
 //! 스캔: ROOTS를 탐색해 산출물 폴더를 찾고 크기와 작업 시각을 계산한다.
 //!
-//! 결과는 `ScanEvent`로 채널에 보낸다. 지금은 호출한 스레드에서 돌고, 5단계에서 백그라운드 스레드로 옮긴다.
+//! 결과는 `ScanEvent`로 채널에 보낸다. TUI는 `spawn`으로 백그라운드 스레드에서 돌리고,
+//! `--json`과 테스트는 `collect`로 끝까지 기다린다.
 
 pub mod activity;
 pub mod detect;
@@ -8,7 +9,7 @@ pub mod size;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
@@ -192,6 +193,17 @@ pub fn run(opts: &ScanOptions, tx: &Sender<ScanEvent>) {
         dirs,
         elapsed: started.elapsed(),
     });
+}
+
+/// 백그라운드 스레드에서 스캔을 시작한다. 돌려받은 `Receiver`를 버리면 스레드는 다음 이벤트를
+/// 보내려다 멈춘다 (다시 스캔할 때 이전 스캔을 버리는 방법).
+pub fn spawn(opts: ScanOptions) -> Receiver<ScanEvent> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("sweep-scan".into())
+        .spawn(move || run(&opts, &tx))
+        .expect("스캔 스레드를 만들지 못했어요");
+    rx
 }
 
 /// 결과를 모아 돌려준다 (`--json`과 테스트용).
@@ -382,6 +394,19 @@ mod tests {
             .find(|a| a.path.ends_with("App-abc"))
             .unwrap();
         assert_eq!(app.top_children[0].name, "Build");
+    }
+
+    #[test]
+    fn spawn_runs_in_background() {
+        let d = fake_dev();
+        let rx = spawn(opts(&[&d.path().join("dev")]));
+        let events: Vec<_> = rx.into_iter().collect();
+        let found = events
+            .iter()
+            .filter(|e| matches!(e, ScanEvent::Found(_)))
+            .count();
+        assert_eq!(found, 4);
+        assert!(matches!(events.last(), Some(ScanEvent::Done { .. })));
     }
 
     #[test]

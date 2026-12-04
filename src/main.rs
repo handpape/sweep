@@ -8,7 +8,7 @@ use crossterm::event::{self, Event};
 use ratatui::layout::Rect;
 use serde::Serialize;
 
-use sweep::app::{App, ScanInfo};
+use sweep::app::App;
 use sweep::config::{self, CliOverrides, Config, FileConfig};
 use sweep::model::{self, Artifact, Child, Kind, Status};
 use sweep::scan::{self, ScanOptions};
@@ -16,6 +16,8 @@ use sweep::ui;
 
 /// 메인 루프가 이벤트를 기다리는 최대 시간.
 const TICK: Duration = Duration::from_millis(100);
+/// 한 번 그릴 때 반영할 스캔 이벤트 최대 수.
+const MAX_EVENTS_PER_TICK: usize = 2_000;
 
 /// 여러 프로젝트에 흩어진 빌드 산출물·의존성 폴더를 찾아 크기순으로 보여주고 정리합니다.
 #[derive(Debug, Parser)]
@@ -69,12 +71,9 @@ fn main() -> Result<()> {
     run_tui(&config, home)
 }
 
-/// 스캔을 끝까지 돌린 뒤 TUI를 띄운다. 비동기 스캔은 5단계에서.
+/// TUI를 띄우고 스캔은 백그라운드 스레드에서 돌린다. 찾는 대로 목록에 더한다.
 fn run_tui(config: &Config, home: Option<PathBuf>) -> Result<()> {
     let opts = ScanOptions::from_config(config, home.as_deref());
-    eprintln!("scanning…");
-    let result = scan::collect(&opts);
-
     let mut app = App::new(
         SystemTime::now(),
         home,
@@ -82,28 +81,48 @@ fn run_tui(config: &Config, home: Option<PathBuf>) -> Result<()> {
         config.stale_days,
         config.min_size,
     );
-    app.scan = ScanInfo {
-        roots: opts.all_roots().len(),
-        dirs: result.dirs,
-        elapsed: Some(result.elapsed),
-    };
-    app.set_items(result.artifacts);
 
     // 패닉 때도 터미널을 되돌리는 훅을 ratatui가 설치한다.
     let mut terminal = ratatui::try_init().context("터미널을 준비하지 못했어요")?;
-    let outcome = event_loop(&mut terminal, &mut app);
+    let outcome = event_loop(&mut terminal, &mut app, &opts);
     ratatui::restore();
     outcome
 }
 
-fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
+fn event_loop(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    opts: &ScanOptions,
+) -> Result<()> {
+    let roots = opts.all_roots().len();
+    app.start_scan(roots, SystemTime::now());
+    let mut scan = scan::spawn(opts.clone());
+
     while !app.should_quit {
+        if app.rescan_requested {
+            // 이전 Receiver를 버리면 이전 스캔 스레드는 다음 이벤트를 보내려다 멈춘다.
+            app.start_scan(roots, SystemTime::now());
+            scan = scan::spawn(opts.clone());
+        }
+        // 쌓인 이벤트를 비운다. 너무 많으면 다음 차례로 넘겨 키 입력이 밀리지 않게 한다.
+        for event in scan.try_iter().take(MAX_EVENTS_PER_TICK) {
+            app.apply(event);
+        }
+
         let size = terminal.size()?;
         app.set_viewport(ui::list_rows(Rect::new(0, 0, size.width, size.height)));
         terminal.draw(|frame| ui::draw(frame, app))?;
+        app.tick = app.tick.wrapping_add(1);
+
         if event::poll(TICK)? {
-            if let Event::Key(key) = event::read()? {
-                app.handle_key(key);
+            // 쌓인 키 입력도 한 번에 처리한다.
+            loop {
+                if let Event::Key(key) = event::read()? {
+                    app.handle_key(key);
+                }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
             }
         }
     }

@@ -55,6 +55,7 @@ fn demo_app() -> App {
         roots: 2,
         dirs: 1284,
         elapsed: Some(Duration::from_millis(3100)),
+        ..ScanInfo::default()
     };
     app.set_items(vec![
         item(
@@ -167,6 +168,19 @@ fn cursor_row_follows_keys() {
     let text = terminal.backend().to_string();
     // 상세 패널이 두 번째 항목을 보여준다.
     assert!(text.contains("41일 전 · 오래됨"), "{text}");
+}
+
+#[test]
+fn scanning_header_shows_spinner_and_counts() {
+    let mut app = demo_app();
+    app.scan.elapsed = None;
+    app.scan.errors = 3;
+    let terminal = render(&mut app, 120, 40);
+    let text = terminal.backend().to_string();
+    assert!(
+        text.contains("⠋ scanning… 1,284 dirs · 7개 찾음 · ⚠ 3개 못 읽음"),
+        "{text}"
+    );
 }
 
 #[test]
